@@ -835,8 +835,13 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                 throw IdeviceGatewayError(.serviceError, reason: "Failed to open remote AFC file, error: (\(msg))")
             }
             defer {
-                verboseLog("[IdeviceGateway] sendIpaAfc() closing remote file handle")
-                afc_file_close(fileHandle)
+                // Close consumes the handle even when it reports an error.
+                if let handle = fileHandle {
+                    if let closeErr = afc_file_close(handle) {
+                        debugLog("[IdeviceGateway] AFC cleanup close failed: \(self.getErrorMessage(from: closeErr))")
+                        idevice_error_free(closeErr)
+                    }
+                }
             }
  
             try ipaBytes.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
@@ -852,30 +857,55 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                     debugLog("[IdeviceGateway] sendIpaAfc() afc_file_write succeeded")
                 }
             }
+            guard let handle = fileHandle else {
+                throw IdeviceGatewayError(.serviceError, reason: "AFC returned no file handle.")
+            }
+            fileHandle = nil
+            if let closeErr = afc_file_close(handle) {
+                defer { idevice_error_free(closeErr) }
+                throw IdeviceGatewayError(.serviceError, reason: "Staged IPA close failed: \(self.getErrorMessage(from: closeErr))")
+            }
+            let info = try self.afcGetFileInfo(client: client, path: path)
+            guard !info.isDirectory, info.fileSize == Int64(ipaBytes.count) else {
+                throw IdeviceGatewayError(.serviceError, reason: "Staged IPA size mismatch; installation not submitted.")
+            }
+            debugLog("[IdeviceGateway] staged IPA close and size verified: \(info.fileSize) bytes")
         }
     }
 
     private func syncInstallIpa(bundleId: String) throws {
         debugLog("[IdeviceGateway] installIpa() called, bundleId: \(bundleId)")
         try verifyInitialized()
-        try performWithEitherService(
-            connectRP: installation_proxy_connect_rsd,
-            connectLockdown: installation_proxy_connect,
-            cleanup: installation_proxy_client_free,
-            serviceName: "instproxy"
-        ) { client in
-            let path = "PublicStaging/\(bundleId)/app.ipa"
-            try path.withCString { pathPtr in
-                verboseLog("[IdeviceGateway] installIpa() calling installation_proxy_install for path: \(path)")
-                let installErr = installation_proxy_install(client, pathPtr, nil)
-                if let installErr = installErr {
-                    let msg = self.getErrorMessage(from: installErr)
-                    debugLog("[IdeviceGateway] installIpa() installation_proxy_install failed: \(msg)")
-                    defer { idevice_error_free(installErr) }
-                    throw IdeviceGatewayError(.serviceError, reason: "Failed to install IPA, error: (\(msg))")
+        do {
+            try performWithEitherService(
+                connectRP: installation_proxy_connect_rsd,
+                connectLockdown: installation_proxy_connect,
+                cleanup: installation_proxy_client_free,
+                serviceName: "instproxy"
+            ) { client in
+                let path = "PublicStaging/\(bundleId)/app.ipa"
+                try path.withCString { pathPtr in
+                    debugLog("[IdeviceGateway] submitting native IPA installation")
+                    let installErr = installation_proxy_install_with_callback(client, pathPtr, nil, { progress, _ in
+                        debugLog("[IdeviceGateway] native installation progress: \(progress)%")
+                    }, nil)
+                    if let installErr = installErr {
+                        let msg = self.getErrorMessage(from: installErr)
+                        debugLog("[IdeviceGateway] installIpa() installation_proxy_install failed: \(msg)")
+                        defer { idevice_error_free(installErr) }
+                        if installErr.pointee.code == 107 && installErr.pointee.sub_code == 3 {
+                            throw IdeviceGatewayError(.installationOutcomeUnknown, reason: "Installation outcome unknown: \(msg). Check the installed app version before retrying.")
+                        }
+                        throw IdeviceGatewayError(.serviceError, reason: "Failed to install IPA, error: (\(msg))")
+                    }
+                    debugLog("[IdeviceGateway] installIpa() installation_proxy_install succeeded")
                 }
-                debugLog("[IdeviceGateway] installIpa() installation_proxy_install succeeded")
             }
+        } catch {
+            // The service defer has already freed the client on the owning queue.
+            // A new operation must establish a fresh tunnel; never replay Install.
+            if pairingFileType == .rppairing { invalidateConnection() }
+            throw error
         }
     }
 
