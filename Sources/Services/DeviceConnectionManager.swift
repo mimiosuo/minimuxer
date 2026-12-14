@@ -19,6 +19,68 @@ actor DeviceConnectionManager {
     private var interfacesCache: Set<NetInfo> = []
     private var connectionConfigCache: ConnectionConfigBinding?
     private var lastConnectionMode: DeviceConnectionMode? = nil
+    private var refreshGeneration: UInt64 = 0
+
+    private func configuredRemoteAddress() -> String? {
+        RemoteEndpointPolicy.configuredAddress(connectionConfigCache?.getRemoteServerIp())
+    }
+
+    private func remoteProbeIsCurrent(_ generation: UInt64, _ ip: String?, _ probeGateway: any DeviceGatewayAPI, _ port: UInt16, _ proto: PairingProtocol) -> Bool {
+        refreshGeneration == generation &&
+        getPreferredConnectionMode() == .remoteServer &&
+        configuredRemoteAddress() == ip &&
+        gateway === probeGateway &&
+        gateway.pairingFileType == proto &&
+        gateway.servicePort == port
+    }
+
+    /// Used only for the remote mode; local VPN discovery retains its existing behavior.
+    private func probeRemote(_ ip: String?, generation: UInt64) async -> Bool? {
+        guard let ip else { return false }
+        let probeGateway = gateway
+        let proto = probeGateway.pairingFileType
+        let port = probeGateway.servicePort
+        let timeout = RemoteEndpointPolicy.timeout(deviceProbeTimeout)
+        // Do not open competing advisory connections during native operations.
+        if probeGateway.hasActiveOperation {
+            return remoteServerIp == ip && isRemoteServerIpReachable
+        }
+        let reachable = await RemoteEndpointPolicy.confirm(probe: {
+            guard !probeGateway.hasActiveOperation else { return false }
+            return (try? await withFFIDispatch {
+                NetworkUtils.testTCP(ip: ip, port: port, timeoutMs: timeout)
+            }) ?? false
+        }, pause: {
+            do {
+                try await Task.sleep(nanoseconds: RemoteEndpointPolicy.retryDelayNs)
+                return true
+            } catch { return false }
+        })
+        guard !Task.isCancelled, remoteProbeIsCurrent(generation, ip, probeGateway, port, proto) else { return nil }
+        // A probe that overlapped the start of an operation is not authoritative.
+        guard !probeGateway.hasActiveOperation else { return remoteServerIp == ip && isRemoteServerIpReachable }
+        if reachable { return true }
+        guard let resolver = connectionConfigCache?.resolveServicePort else { return false }
+        let resolved = await resolver(ServicePort(protocolType: proto, port: port))
+        guard !Task.isCancelled, remoteProbeIsCurrent(generation, ip, probeGateway, port, proto) else { return nil }
+        guard !probeGateway.hasActiveOperation else { return remoteServerIp == ip && isRemoteServerIpReachable }
+        guard resolved.protocolType == proto, resolved.port != port else { return false }
+        let candidateReachable = (try? await withFFIDispatch {
+            NetworkUtils.testTCP(ip: ip, port: resolved.port, timeoutMs: timeout)
+        }) ?? false
+        guard !Task.isCancelled, remoteProbeIsCurrent(generation, ip, probeGateway, port, proto) else { return nil }
+        guard candidateReachable else { return false }
+        // A successful candidate is applied only if no native operation has started.
+        let applied = probeGateway.setDiscoveredPortIfIdle(resolved.port, for: proto, expectedPort: port, expectedEndpoint: ip)
+        if applied { connectionConfigCache?.didApplyServicePort?(resolved) }
+        return applied
+    }
+
+    func remoteObservation() -> RemoteEndpointPolicy.Observation? {
+        guard getPreferredConnectionMode() == .remoteServer,
+              configuredRemoteAddress() == remoteServerIp else { return nil }
+        return .init(address: remoteServerIp, reachable: isRemoteServerIpReachable)
+    }
     
     // local vpn params
     var vpnIface: TunnelNetInfo?
@@ -47,6 +109,7 @@ actor DeviceConnectionManager {
     }
 
     func bindConnectionConfig(_ binding: ConnectionConfigBinding) {
+        refreshGeneration &+= 1
         connectionConfigCache = binding
         // ensure started if not started already
         let connectionMode = binding.getConnectionMode()
@@ -68,19 +131,25 @@ actor DeviceConnectionManager {
             debugLog("[minimuxer] [iface] tcpProbe skipped — IP is nil or empty")
             return false
         }
-        let currentProtocol = gateway.pairingFileType
-        let currentPort = gateway.servicePort
+        let probeGateway = gateway
+        let generation = refreshGeneration
+        let currentProtocol = probeGateway.pairingFileType
+        let currentPort = probeGateway.servicePort
         var reachable = NetworkUtils.testTCP(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
 
         if !reachable, let resolver = connectionConfigCache?.resolveServicePort {
             let current = ServicePort(protocolType: currentProtocol, port: currentPort)
             let resolved = await resolver(current)
 
-            if resolved.port != currentPort {
+            guard refreshGeneration == generation, gateway === probeGateway,
+                  getPreferredConnectionMode() == .localVPN, gateway.pairingFileType == currentProtocol,
+                  gateway.servicePort == currentPort else { return false }
+            if resolved.protocolType == currentProtocol && resolved.port != currentPort && !probeGateway.hasActiveOperation {
                 // retry probe after resolving new target port
                 let newPortReachable = NetworkUtils.testTCP(ip: ip, port: resolved.port, timeoutMs: deviceProbeTimeout)
                 if newPortReachable {
                     gateway.setPort(resolved.port, for: currentProtocol)
+                    connectionConfigCache?.didApplyServicePort?(resolved)
                     reachable = true
                 }
             }
@@ -92,14 +161,25 @@ actor DeviceConnectionManager {
     @discardableResult
     func refresh(quietScan: Bool = false) async -> Bool {
         let connectionMode = getPreferredConnectionMode()
-        defer { lastConnectionMode = connectionMode }
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        defer {
+            if refreshGeneration == generation && getPreferredConnectionMode() == connectionMode {
+                lastConnectionMode = connectionMode
+            }
+        }
 
         switch connectionMode {
             case .notConfigured:
-                debugLog("[minimuxer] [iface] connection mode not configured. skipping refresh...")
-                return false
+                let changed = lastConnectionMode != .notConfigured
+                gateway.setDeviceEndpointIp(nil)
+                remoteServerIp = nil
+                isRemoteServerIpReachable = false
+                connectionConfigCache?.setRemoteReachable(false)
+                return changed
             
             case .localVPN:
+                if lastConnectionMode == .remoteServer { gateway.setDeviceEndpointIp(nil) }
                 // cache last state in locals
                 let lastInterfacesCache = interfacesCache
                 let lastVpnIface = vpnIface
@@ -113,6 +193,7 @@ actor DeviceConnectionManager {
                 interfacesCache = NetworkIfaceScanner.scan(quiet: quietScan)
                 
                 let (resolvedTunnel, candidatePeer, isDerivedReachable) = await resolveLocalVPNTunnel(from: interfacesCache)
+                guard refreshGeneration == generation, getPreferredConnectionMode() == connectionMode else { return false }
                 vpnIface = resolvedTunnel
                 reportedPeerIp = resolvedTunnel?.linkLayerDestinationIP?.v4?.host
                 derivedPeerIp = candidatePeer?.ip
@@ -121,8 +202,16 @@ actor DeviceConnectionManager {
 
                 let rawOverrideIp = connectionConfigCache?.getOverrideTunnelPeerIp()
                 overridePeerIp = (rawOverrideIp?.isEmpty ?? true) ? nil : rawOverrideIp
-                isOverridePeerIpReachable = await tcpProbe(overridePeerIp)
+                let overrideReachable = await tcpProbe(overridePeerIp)
+                guard refreshGeneration == generation, getPreferredConnectionMode() == connectionMode else { return false }
+                isOverridePeerIpReachable = overrideReachable
             
+                // Apply the effective local endpoint in the same actor turn.
+                let effectiveIp = overridePeerIp != nil
+                    ? (isOverridePeerIpReachable ? overridePeerIp : nil)
+                    : (isDerivedPeerIpReachable ? derivedPeerIp : nil)
+                gateway.setDeviceEndpointIp(vpnIface == nil ? nil : effectiveIp)
+
                 let isOverrideIpUnchanged = lastOverrideIp == overridePeerIp
                 let isDerivedIpUnchanged = lastDerivedPeer == derivedPeerIp && lastDerivedPeerMask == derivedPeerSubnetMask
                 let isReportedIpUnchanged = lastReportedPeer == reportedPeerIp
@@ -147,6 +236,8 @@ actor DeviceConnectionManager {
                 connectionConfigCache?.setTunnelPeerReachable(isDerivedPeerIpReachable)
                 connectionConfigCache?.setOverrideTunnelPeerReachable(isOverridePeerIpReachable)
                 // clear auto discovered reachability state
+                remoteServerIp = nil
+                isRemoteServerIpReachable = false
                 connectionConfigCache?.setRemoteReachable(false)
             
                 debugLog("""
@@ -165,9 +256,13 @@ actor DeviceConnectionManager {
                 return true
 
             case .remoteServer:
-                let rawServerIp = connectionConfigCache?.getRemoteServerIp()
-                let serverIp = (rawServerIp?.isEmpty ?? true) ? nil : rawServerIp
-                let reachable = await tcpProbe(serverIp)
+                let serverIp = configuredRemoteAddress()
+                // This is a user-configured address, not the result of a probe.
+                gateway.setDeviceEndpointIp(serverIp)
+                guard let reachable = await probeRemote(serverIp, generation: generation),
+                      refreshGeneration == generation,
+                      getPreferredConnectionMode() == connectionMode,
+                      configuredRemoteAddress() == serverIp else { return false }
                 if self.lastConnectionMode == connectionMode && serverIp == remoteServerIp && reachable == isRemoteServerIpReachable {
                     debugLog("[minimuxer] [iface] no remote server state changes detected, skipping refresh")
                     return false

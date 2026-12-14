@@ -86,7 +86,7 @@ public enum NetworkUtils {
         }
 
         var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-        let result = poll(&pfd, 1, Int32(timeoutMs))
+        let result = poll(&pfd, 1, Int32(clamping: max(1, timeoutMs)))
         let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
 
         let hasOutput = (pfd.revents & Int16(POLLOUT)) != 0

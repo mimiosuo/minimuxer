@@ -54,6 +54,7 @@ public struct ConnectionConfigBinding: Sendable {
     public let getOverrideTunnelPeerIp: @Sendable () -> String
     public let getRemoteServerIp: @Sendable () -> String
     public let resolveServicePort: (@Sendable (ServicePort) async -> ServicePort)?
+    public let didApplyServicePort: (@Sendable (ServicePort) -> Void)?
 
     public init(
         setTunnelIfaceIp: @escaping @Sendable (String?) -> Void,
@@ -68,7 +69,8 @@ public struct ConnectionConfigBinding: Sendable {
         getConnectionMode: @escaping @Sendable () -> DeviceConnectionMode,
         resolveServicePort: (@Sendable (ServicePort) async -> ServicePort)? = { servicePort in
             ServicePort(protocolType: servicePort.protocolType, port: servicePort.protocolType.defaultPort)
-        }
+        },
+        didApplyServicePort: (@Sendable (ServicePort) -> Void)? = nil
     ) {
         self.setTunnelIfaceIp = setTunnelIfaceIp
         self.setTunnelPeerIp = setTunnelPeerIp
@@ -81,6 +83,7 @@ public struct ConnectionConfigBinding: Sendable {
         self.setOverrideTunnelPeerReachable = setOverrideTunnelPeerReachable
         self.getConnectionMode = getConnectionMode
         self.resolveServicePort = resolveServicePort
+        self.didApplyServicePort = didApplyServicePort
     }
 }
 
@@ -225,7 +228,7 @@ public final class Minimuxer: MinimuxerFacade, @unchecked Sendable {
             self.deviceProvider.setGateway(newGateway)
         }
 
-        if let newPort = params.remotePairingPort, newPort != Self.currentRemotePairingPort {
+        if let newPort = params.remotePairingPort, newPort != Self.currentRemotePairingPort || newPort != self.gateway.getPort(for: .rppairing) {
             Self.currentRemotePairingPort = newPort
             self.gateway.setPort(newPort, for: .rppairing)
         }

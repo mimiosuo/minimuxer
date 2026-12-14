@@ -119,10 +119,9 @@ public final class LibimobiledeviceGateway: BaseDeviceGateway, DeviceGatewayAPI,
     }
 
     public override func stop() async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation(timeout: 30) {
             self.cleanup()
         }
-        try await super.stop()
     }
 
     public override func setLogging(_ enabled: Bool) {
@@ -138,7 +137,7 @@ public final class LibimobiledeviceGateway: BaseDeviceGateway, DeviceGatewayAPI,
     }
 
     private func requireDeviceEndpointIp() throws -> String {
-        guard let ip = self.deviceEndpointIp, !ip.isEmpty else {
+        guard let ip = self.operationEndpointIp, !ip.isEmpty else {
             debugLog("[LibimobiledeviceGateway] operation failed because deviceEndpointIp is nil or empty")
             throw LibimobiledeviceGatewayError(.deviceEndpointIpNotAvailable, reason: "Device endpoint IP has not been configured")
         }
@@ -151,7 +150,7 @@ public final class LibimobiledeviceGateway: BaseDeviceGateway, DeviceGatewayAPI,
             throw LibimobiledeviceGatewayError(.notInitialized, reason: "RPPairing identity not loaded")
         }
         let host = try requireDeviceEndpointIp()
-        let port = getPort(for: .rppairing)
+        let port = operationPort(for: .rppairing)
         var client: rppairing_client_t? = nil
         let err = rppairing_client_new(host, port, MinimuxerConstants.appName, &client)
         guard err == RPPAIRING_E_SUCCESS, let client = client else {
@@ -1399,85 +1398,85 @@ public final class LibimobiledeviceGateway: BaseDeviceGateway, DeviceGatewayAPI,
 // Async FFI Dispatcher Extensions
 extension LibimobiledeviceGateway {
     public func start(pairingFileContent: String, preferred: PairingProtocol?) async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation(timeout: 60) {
             try self.syncStart(pairingFileContent: pairingFileContent, preferred: preferred)
         }
     }
 
     public func fetchUDID() async throws -> String {
-        try await withFFIDispatch {
+        try await withGatewayOperation(timeout: 30) {
             try self.syncFetchUDID()
         }
     }
 
     public func getLockdownValue(key: String) async throws -> String {
-        try await withFFIDispatch {
+        try await withGatewayOperation(timeout: 30) {
             try self.syncGetLockdownValue(key: key)
         }
     }
 
     public func installProvisioningProfile(profile: Data) async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             try self.syncInstallProvisioningProfile(profile: profile)
         }
     }
 
     public func removeProvisioningProfile(id: String) async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             try self.syncRemoveProvisioningProfile(id: id)
         }
     }
 
     public func removeApp(bundleId: String) async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             try self.syncRemoveApp(bundleId: bundleId)
         }
     }
 
     public func sendIpaAfc(bundleId: String, ipaBytes: Data) async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation(timeout: 600) {
             try self.syncsendIpaAfc(bundleId: bundleId, ipaBytes: ipaBytes)
         }
     }
 
     public func sendAppBundleAfc(bundleId: String, appURL: URL) async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation(timeout: 600) {
             try self.syncsendAppBundleAfc(bundleId: bundleId, appURL: appURL)
         }
     }
 
     public func installIpa(bundleId: String) async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation(timeout: 300) {
             try self.syncInstallIpa(bundleId: bundleId)
         }
     }
 
     public func installAppBundle(bundleId: String, appName: String) async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation(timeout: 300) {
             try self.syncInstallAppBundle(bundleId: bundleId, appName: appName)
         }
     }
 
     public func debugApp(appId: String) async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             try self.syncDebugApp(appId: appId)
         }
     }
 
     public func debugProcess(pid: UInt32) async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             try self.syncDebugProcess(pid: pid)
         }
     }
 
     public func dumpProfiles(docsPath: String) async throws -> String {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             try self.syncDumpProfiles(docsPath: docsPath)
         }
     }
 
     public func performHeartbeat(interval: UInt64) async throws -> UInt64 {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             var newInterval: UInt64 = 0
             try self.syncPerformHeartbeat(interval: interval, newInterval: &newInterval)
             return newInterval > 0 ? newInterval : 1000
@@ -1485,19 +1484,19 @@ extension LibimobiledeviceGateway {
     }
 
     public func mountPersonalizedDdi(image: Data, trustcache: Data, manifest: Data) async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             try self.syncMountPersonalizedDdi(image: image, trustcache: trustcache, manifest: manifest)
         }
     }
 
     public func isDDIMounted() async throws -> Bool {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             try self.syncIsDDIMounted()
         }
     }
 
     public func mountDeveloperImage(image: Data, signature: Data) async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             try self.syncMountDeveloperImage(image: image, signature: signature)
         }
     }
@@ -1526,25 +1525,25 @@ extension LibimobiledeviceGateway {
     }
 
     public func afcListDirectory(bundleId: String, path: String) async throws -> [String] {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             try self.syncAfcListDirectory(bundleId: bundleId, path: path)
         }
     }
 
     public func afcReadFile(bundleId: String, path: String) async throws -> Data {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             try self.syncAfcReadFile(bundleId: bundleId, path: path)
         }
     }
 
     public func afcGetFileInfo(bundleId: String, path: String) async throws -> (isDirectory: Bool, fileSize: Int64) {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             try self.syncAfcGetFileInfo(bundleId: bundleId, path: path)
         }
     }
 
     public func wipeContainer(identifier: String) async throws {
-        try await withFFIDispatch {
+        try await withGatewayOperation {
             try self.syncWipeContainer(identifier: identifier)
         }
     }
