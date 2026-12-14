@@ -39,6 +39,27 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     private actor State {
         var started = false
         var observationTask: Task<Void, Never>? = nil
+        private var refreshTask: Task<Void, Never>?
+        private var refreshPending = false
+
+        // Coalesce overlapping refreshes. The manager also rejects stale results
+        // if the binding or endpoint changes while an asynchronous probe is out.
+        func requestRefresh(_ action: @escaping @Sendable () async -> Void) async {
+            if let task = refreshTask {
+                refreshPending = true
+                await task.value
+                return
+            }
+            let task = Task {
+                repeat {
+                    refreshPending = false
+                    await action()
+                } while refreshPending && !Task.isCancelled
+                refreshTask = nil
+            }
+            refreshTask = task
+            await task.value
+        }
         
         func with<T>(_ body: (isolated State) throws -> T) rethrows -> T {
             try body(self)
@@ -89,18 +110,23 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     }
     
     func refreshEndpoint() async {
+        await state.requestRefresh { [weak self] in
+            await self?.refreshEndpointOnce()
+        }
+    }
+
+    private func refreshEndpointOnce() async {
         let manager = self.connectionManager
         verboseLog("[minimuxer] [net] refreshing interfaces list and peers")
         let ifacesChanged = await manager.refresh()
         
-        guard ifacesChanged else {
-            return
-        }
-        
         let connectionMode = await manager.getPreferredConnectionMode()
+        // Reapply an explicit address even if the health bit did not change.
+        // This also handles a newly selected gateway backend.
+        guard ifacesChanged || connectionMode == .remoteServer else { return }
         switch connectionMode {
             case .notConfigured:
-                debugLog("[minimuxer] [net] connection mode not configured. skipping endpoint update...")
+                proxyServer.notifyDeviceDetached()
                 return
                 
             case .localVPN:
@@ -127,39 +153,33 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
 
                     if let peer = effectiveIp {
                         verboseLog("[minimuxer] [net] update device IP with effective tunnel peer: '\(effectivePeer)'")
-                        await self.endpoint.update(peer)
                         self.proxyServer.notifyDeviceAttached(tunnelPeerIp: peer)
                     } else {
                         verboseLog("[minimuxer] [net] peer not available for \(info.name)")
-                        await self.endpoint.clear()
                         self.proxyServer.notifyDeviceDetached()
                     }
 
                 } else {
                     verboseLog("[minimuxer] [net] no local VPN interface detected")
-                    await self.endpoint.clear()
                     self.proxyServer.notifyDeviceDetached()
                 }
             
             case .remoteServer:
-                let isReachable = await manager.isRemoteServerIpReachable
-                if let remoteIp = await manager.remoteServerIp {
-                    verboseLog("""
-                    [minimuxer] [net] remote server endpoint detected \(isReachable ? "and reachable" : "but unreachable")
-                      • remoteServerIp: \(remoteIp)
-                    
-                    """)
-                    if isReachable {
-                        await self.endpoint.update(remoteIp)
-                        self.proxyServer.notifyDeviceAttached(tunnelPeerIp: remoteIp)
-                    } else {
-                        await self.endpoint.clear()
-                        self.proxyServer.notifyDeviceDetached()
+                guard let observation = await manager.remoteObservation() else { return }
+                if let configured = RemoteEndpointPolicy.endpoint(for: observation) {
+                    // Preserve the address even if the probe fails. The gateway
+                    // serializes actual operations and reports actual I/O errors.
+                    let currentGateway = await manager.gateway
+                    guard currentGateway.deviceEndpointIp == configured else { return }
+                    if observation.reachable {
+                        proxyServer.notifyDeviceAttached(tunnelPeerIp: configured)
+                    } else if !currentGateway.hasActiveOperation {
+                        proxyServer.notifyDeviceDetached()
                     }
+                    debugLog("[minimuxer] [net] remote endpoint retained; reachable=\(observation.reachable)")
                 } else {
-                    verboseLog("[minimuxer] [net] remote server endpoint unreachable")
-                    await self.endpoint.clear()
-                    self.proxyServer.notifyDeviceDetached()
+                    // Explicit removal is different from an advisory failure.
+                    proxyServer.notifyDeviceDetached()
                 }
             }
     }

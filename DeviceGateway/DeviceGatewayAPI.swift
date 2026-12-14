@@ -31,6 +31,10 @@ public protocol DeviceGatewayAPI: AnyObject, Sendable {
 
     func getPort(for protocolType: PairingProtocol) -> UInt16
     func setPort(_ port: UInt16, for protocolType: PairingProtocol)
+    var hasActiveOperation: Bool { get }
+    var deviceEndpointIp: String? { get }
+    var deviceSessionRevision: UInt64 { get }
+    func setDiscoveredPortIfIdle(_ port: UInt16, for protocolType: PairingProtocol, expectedPort: UInt16, expectedEndpoint: String) -> Bool
 
     func start(pairingFileContent: String, preferred: PairingProtocol?) async throws
     func stop() async throws

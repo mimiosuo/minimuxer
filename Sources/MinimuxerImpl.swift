@@ -62,6 +62,9 @@ final internal class MinimuxerImpl: MinimuxerAPI {
 
         self.network.onNetworkChanged = { [weak self] in
             guard let self = self else { return }
+            // The path monitor is advisory; do not queue a fresh lockdown
+            // request behind an in-flight AFC or installation call.
+            guard !self.gateway.hasActiveOperation else { return }
             let readyResult = await self.isReady()
             debugLog("[minimuxer] [net] publishing status update to subscribers")
             self.statusSubject.send(readyResult)
@@ -176,7 +179,25 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             }
         }
         
-        let peerReachable = testDeviceConnection(ifaddr: deviceIp)
+        let checkedGateway = gateway
+        let checkedSession = checkedGateway.deviceSessionRevision
+        let port = checkedGateway.servicePort
+        let timeout = RemoteEndpointPolicy.timeout(deviceProbeTimeout)
+        let peerReachable: Bool
+        if connectionMode == .remoteServer {
+            peerReachable = await RemoteEndpointPolicy.confirm(probe: {
+                (try? await withFFIDispatch {
+                    NetworkUtils.testTCP(ip: deviceIp, port: port, timeoutMs: timeout)
+                }) ?? false
+            }, pause: {
+                do {
+                    try await Task.sleep(nanoseconds: RemoteEndpointPolicy.retryDelayNs)
+                    return true
+                } catch { return false }
+            })
+        } else {
+            peerReachable = testDeviceConnection(ifaddr: deviceIp)
+        }
         if !peerReachable {
             switch connectionMode {
                 case .localVPN:
@@ -190,6 +211,11 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             }
         }
 
+        guard checkedGateway === gateway,
+              checkedGateway.deviceSessionRevision == checkedSession,
+              checkedGateway.servicePort == port else {
+            return .failure(.notReachable("Device configuration changed during readiness check; retry."))
+        }
         let deviceUDID: String
         do {
             deviceUDID = try await fetchUDID()
@@ -291,6 +317,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             throw connectionNotConfiguredError()
         }
         await self.network.start()
+        await self.network.refreshEndpoint()
 
         // actor serialization scope
         await state.with{
@@ -366,7 +393,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
   
     func testDeviceConnection(ifaddr: String, timeout: Int) -> Bool {
-        return NetworkUtils.testTCP(ip: ifaddr, port: self.gateway.servicePort, timeoutMs: timeout)
+        return NetworkUtils.testTCP(ip: ifaddr, port: self.gateway.servicePort, timeoutMs: RemoteEndpointPolicy.timeout(timeout))
     }
 
     private func ensureDDIMounted() async throws(MinimuxerError) {

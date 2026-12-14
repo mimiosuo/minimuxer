@@ -32,9 +32,97 @@ open class BaseDeviceGateway: @unchecked Sendable {
         }
     }
 
-    public package(set) var deviceEndpointIp: String? = nil
     public package(set) var isInitialized: Bool = false
-    private var protocolPorts: [PairingProtocol: UInt16] = [:]
+    private let configurationLock = NSLock()
+    private var desiredConfiguration = GatewayConnectionConfiguration()
+    private var appliedConfiguration = GatewayConnectionConfiguration()
+    private var pendingOperations = 0
+    private var quarantined = false
+    private var admissionEpoch: UInt64 = 0
+    private var sessionRevision: UInt64 = 0
+    private let nativeQueue = DispatchQueue(label: "minimuxer.gateway.native")
+
+    public var deviceEndpointIp: String? {
+        configurationLock.withLock { desiredConfiguration.endpoint }
+    }
+
+    public var deviceSessionRevision: UInt64 {
+        configurationLock.withLock { sessionRevision }
+    }
+
+    public var hasActiveOperation: Bool {
+        configurationLock.withLock { pendingOperations > 0 }
+    }
+
+    // Only read these from a native-operation closure.
+    package var operationEndpointIp: String? { appliedConfiguration.endpoint }
+    package func operationPort(for proto: PairingProtocol) -> UInt16 { appliedConfiguration.port(for: proto) }
+
+    /// The deadline is a caller-side bound, not cancellation of C/Rust work.
+    /// On expiry, reject other work until the original call has returned and
+    /// invalidate its native handles only on the owning queue.
+    package func withGatewayOperation<T: Sendable>(
+        timeout: TimeInterval? = nil,
+        _ action: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let (revision, epoch, session) = try configurationLock.withLock {
+            guard !quarantined else {
+                throw DeviceGatewayError(.serviceError, reason: "A previous device operation timed out and is still running. Wait for it to finish or restart the app; do not repeat installation.")
+            }
+            pendingOperations += 1
+            return (desiredConfiguration.revision, admissionEpoch, sessionRevision)
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            let ticket = NativeOperationCompletion<T>(continuation)
+            if let timeout {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    ticket.expire(
+                        beforeStart: DeviceGatewayError(.serviceError, reason: "Device operation timed out before it started."),
+                        whileRunning: DeviceGatewayError(.serviceError, reason: "Device operation timed out; its outcome is unknown. Do not retry until the device state has been checked.")
+                    ) {
+                        guard let self else { return }
+                        self.configurationLock.withLock {
+                            self.quarantined = true
+                            self.admissionEpoch &+= 1
+                        }
+                    }
+                }
+            }
+            nativeQueue.async {
+                guard ticket.begin() else {
+                    self.configurationLock.withLock { self.pendingOperations -= 1 }
+                    return
+                }
+                let result = Result<T, Error> {
+                    let snapshot = try self.configurationLock.withLock {
+                        guard !self.quarantined, self.admissionEpoch == epoch else {
+                            throw DeviceGatewayError(.serviceError, reason: "Queued operation discarded after a previous operation timed out.")
+                        }
+                        guard self.desiredConfiguration.revision == revision, self.sessionRevision == session else {
+                            throw DeviceGatewayError(.serviceError, reason: "Device endpoint changed while the operation was queued; start a new operation.")
+                        }
+                        return self.desiredConfiguration
+                    }
+                    if self.appliedConfiguration != snapshot {
+                        self.invalidateConnection()
+                        self.appliedConfiguration = snapshot
+                    }
+                    return try action()
+                }
+                ticket.finish(result) { expiredWhileRunning in
+                    if expiredWhileRunning {
+                        // Only the native queue may free the handles after a call.
+                        self.invalidateConnection()
+                    }
+                    self.configurationLock.withLock {
+                        self.pendingOperations -= 1
+                        if expiredWhileRunning { self.quarantined = false }
+                    }
+                }
+            }
+        }
+    }
 
     public init() throws {
         if Self.self === BaseDeviceGateway.self {
@@ -43,10 +131,16 @@ open class BaseDeviceGateway: @unchecked Sendable {
     }
 
     public func setPairingFileData(_ data: Data?) {
+        if pairingFileData != data {
+            configurationLock.withLock { sessionRevision &+= 1 }
+        }
         self.pairingFileData = data
     }
 
     public func setPairingFileType(_ type: PairingProtocol) {
+        if pairingFileType != type {
+            configurationLock.withLock { sessionRevision &+= 1 }
+        }
         self.pairingFileType = type
     }
 
@@ -55,7 +149,7 @@ open class BaseDeviceGateway: @unchecked Sendable {
     }
 
     public func getPort(for protocolType: PairingProtocol) -> UInt16 {
-        protocolPorts[protocolType] ?? protocolType.defaultPort
+        configurationLock.withLock { desiredConfiguration.port(for: protocolType) }
     }
 
     private var logTag: String {
@@ -63,20 +157,26 @@ open class BaseDeviceGateway: @unchecked Sendable {
     }
 
     public func setPort(_ port: UInt16, for protocolType: PairingProtocol) {
-        guard protocolPorts[protocolType] != port else { return }
-        debugLog("[\(logTag)] setPort(\(port), for: .\(protocolType)) called")
-        protocolPorts[protocolType] = port
-        invalidateConnection()
+        configurationLock.withLock {
+            desiredConfiguration.setPort(port, for: protocolType)
+        }
     }
 
     public func setDeviceEndpointIp(_ ip: String?) {
-        debugLog("[\(logTag)] setDeviceEndpointIp(\(ip ?? "nil")) called")
-        guard deviceEndpointIp != ip else {
-            debugLog("[\(logTag)] setDeviceEndpointIp: IP is already \(ip ?? "nil"), skipping invalidation")
-            return
+        configurationLock.withLock {
+            if desiredConfiguration.endpoint != ip { sessionRevision &+= 1 }
+            desiredConfiguration.setEndpoint(ip)
         }
-        deviceEndpointIp = ip
-        invalidateConnection()
+    }
+
+    public func setDiscoveredPortIfIdle(_ port: UInt16, for protocolType: PairingProtocol, expectedPort: UInt16, expectedEndpoint: String) -> Bool {
+        configurationLock.withLock {
+            guard pendingOperations == 0,
+                  desiredConfiguration.endpoint == expectedEndpoint,
+                  desiredConfiguration.port(for: protocolType) == expectedPort else { return false }
+            desiredConfiguration.setPort(port, for: protocolType)
+            return true
+        }
     }
 
     open func setLogging(_ enabled: Bool) {

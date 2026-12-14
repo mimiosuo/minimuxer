@@ -24,7 +24,7 @@ public enum MinimuxerConstants {
     public static let vpnHandshakeTimeoutNs: UInt64 = 10_000_000_000
     
     public static let deviceFetchTimeoutMs: UInt16 = 5000
-    public static var defaultTCPProbeTimeoutMs: Int = 250
+    public static var defaultTCPProbeTimeoutMs: Int = 1_500
     
     public static let pkgPath = "PublicStaging"
     public static let usbmuxdEnvKey = "USBMUXD_SOCKET_ADDRESS"

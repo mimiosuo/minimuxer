@@ -70,6 +70,8 @@ let package = Package(
             ],
             sources: [
                 "BaseDeviceGateway.swift",
+                "GatewayConnectionConfiguration.swift",
+                "NativeOperationCompletion.swift",
                 "DeviceGatewayAPI.swift",
                 "DeviceGatewayError.swift",
                 "DeviceGatewayLogging.swift"
