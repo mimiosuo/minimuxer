@@ -22,3 +22,5 @@ target/
 **/target/
 RustBridge/lib
 .swiftpm/
+# Generated from the exact native source pin by scripts/build-patched-idevice.sh
+/DeviceGateway/IDevice.xcframework/

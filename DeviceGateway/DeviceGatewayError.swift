@@ -17,6 +17,7 @@ open class DeviceGatewayError: LocalizedError, CustomStringConvertible, @uncheck
         public static let invalidPairingFile = Code("invalidPairingFile")
         public static let connectionFailed = Code("connectionFailed")
         public static let serviceError = Code("serviceError")
+        public static let installationOutcomeUnknown = Code("installationOutcomeUnknown")
         public static let noConnection = Code("noConnection")
         public static let notInitialized = Code("notInitialized")
         public static let deviceEndpointIpNotAvailable = Code("deviceEndpointIpNotAvailable")
@@ -40,6 +41,8 @@ open class DeviceGatewayError: LocalizedError, CustomStringConvertible, @uncheck
             return "Failed to connect to device: \(reason)"
         case .serviceError:
             return "Service operation failed: \(reason)"
+        case .installationOutcomeUnknown:
+            return reason
         case .noConnection:
             return reason.isEmpty ? "No connection to the device." : reason
         case .notInitialized:
